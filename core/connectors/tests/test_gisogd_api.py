@@ -86,6 +86,15 @@ class TestGisogdApi(unittest.TestCase):
             self.assertTrue((Path(td) / "virtual1742.shp.gz").is_file())
             self.assertFalse((Path(td) / "virtual1742.geojson.gz").exists(), "прежний GeoJSON-кэш не пишется")
 
+    def test_cached_archive_streams_from_disk(self):
+        # свежий SHP, но устаревший lines2: перестроение не должно распаковывать весь архив в память (OOM 11.12.2026)
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "virtual1742.shp.gz"
+            path.write_bytes(gzip.compress(shp_zip(LAYER)))
+            with mock.patch.object(gisogd_api, "_inflate", side_effect=AssertionError("архив распакован в память")):
+                r = GisogdApi(transport=lambda *a: self.fail("свежий кэш не скачивается"), cache_dir=td).fetch(BBOX, "virtual1742")
+            self.assertEqual(len(r["features"]), 1)
+
     def test_line_cache_gives_same_answer(self):
         # второй запрос идёт по построчному кэшу: те же объекты, те же ключи, без сети
         t = FakeTransport()
@@ -393,6 +402,16 @@ class CappedTitles(unittest.TestCase):
             self.assertTrue((Path(td) / "ppppppt.csv.gz").exists())
             Path(td, "ppppppt.shp.lines2.gz").unlink()               # построчный кэш потерян: слой и CSV — с диска
             r = GisogdApi(transport=lambda *a, **k: self.fail("нужен кэш, а не сеть"), cache_dir=td).fetch(BBOX, "ppppppt")
+            self.assertEqual(self.titles(r)[2610], self.TITLE)
+
+    def test_csv_cached_streams_from_disk(self):
+        # 242 МБ CSV у земельных участков не должны превращаться в несколько полных строк в памяти (OOM 11.12.2026)
+        layer, calls = self.layer(), []
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(gisogd_api, "_rust_store", return_value=None):
+            GisogdApi(transport=self.transport(layer, self.csv_bytes(), calls), cache_dir=td).fetch(BBOX, "ppppppt")
+            Path(td, "ppppppt.shp.lines2.gz").unlink()
+            with mock.patch.object(gisogd_api.io, "StringIO", side_effect=AssertionError("CSV собран в памяти")):
+                r = GisogdApi(transport=lambda *a: self.fail("нужен кэш, а не сеть"), cache_dir=td).fetch(BBOX, "ppppppt")
             self.assertEqual(self.titles(r)[2610], self.TITLE)
 
     def test_csv_missing_keeps_shp_value_and_notes(self):
