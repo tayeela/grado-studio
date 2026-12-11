@@ -126,7 +126,7 @@ CSV_TO_DBF = {"document_name": "document_1", "isogd_card_number": "isogd_card", 
 
 _CSV_COOLDOWN = 3600          # после сбоя CSV новый запрос к порталу по этому слою — не раньше чем через час
 
-_MAX_LAYER = 512 * 2**20      # потолок слоя, собираемого в памяти (_http_get), — и сжатого, и распакованного
+_MAX_LAYER = 512 * 2**20      # потолок архива: в памяти (_http_get) и при потоковой записи на диск
 _MAX_STREAM = 2 * 2**30       # потолок потоковой выгрузки на диск (ЕГКО: газоны — 1,3 ГБ)
 _CODE_RE = re.compile(r"[A-Za-z0-9_.-]+")
 
@@ -354,15 +354,6 @@ def _shp_features(zf, code, full_names=False):
         raise ConnectorError(f"ГИС ОГД: слой {code} — архив SHP повреждён или не разобран") from None
 
 
-def _zip_of(raw, code):
-    import io
-    import zipfile
-    try:
-        return zipfile.ZipFile(io.BytesIO(raw))
-    except zipfile.BadZipFile:
-        raise ConnectorError(f"ГИС ОГД: слой {code} — ответ не архив SHP") from None
-
-
 def _geom_bbox(geom):
     """Габариты геометрии GeoJSON (любой вложенности) → (w, s, e, n) | None."""
     xs, ys = [], []
@@ -405,7 +396,7 @@ class GisogdApi(Connector):
         map_name="base2" (ЕГКО): слой идёт потоком и раскладывается по клеткам сетки на диске — в памяти его нет
         ни при выгрузке, ни при выборке; ключ объекта несёт карту («base2:код:id»), потому что коды base2 пишутся
         так же, как коды isogd (virtual6…). clip=True — объекты режутся по рамке области, а не отбираются целиком.
-        Карта isogd работает как раньше (слой целиком в памяти, ключ «код:id»).
+        Карта isogd разбирает архив из временного файла, не собирая его целиком в памяти; ключ объекта — «код:id».
         gate() — контекст очереди к порталу только на время запроса к сети: слой из кэша очереди не ждёт (26.10.2026)."""
         self.transport = transport or _http_get
         self.gate = gate or contextlib.nullcontext
@@ -439,8 +430,12 @@ class GisogdApi(Connector):
 
     def _chunks(self, url, code):
         """Распакованные куски выгрузки; ход — в progress по полученным байтам."""
+        yield from self._download_chunks(url, code)
+
+    def _download_chunks(self, url, code, final_stage="index", timeout=900):
+        """То же с выбором последнего этапа и ожидания: большие архивы ИСОГД скачиваются тем же потоком."""
         if self.transport is _http_get:
-            total, it = _http_stream(url)
+            total, it = _http_stream(url, timeout=timeout)
         else:                                       # тестовый транспорт отдаёт байты целиком
             raw = self.transport(url)
             total, it = len(raw), (raw[i:i + 65536] for i in range(0, len(raw), 65536))
@@ -452,7 +447,7 @@ class GisogdApi(Connector):
                 told = got
             yield c
         if self.progress:
-            self.progress(code, got, total, "index")
+            self.progress(code, got, total, final_stage)
 
     def _stream_build(self, code, query):
         """Выгрузить слой (zip SHP) потоком на диск, затем разобрать по записи: объекты в области — сразу в ответ,
@@ -595,33 +590,46 @@ class GisogdApi(Connector):
     def _cache_path(self, code):
         return self._cache_child(code, f"{code}.shp.gz")
 
-    def _layer_bytes(self, code):
-        """Слой целиком: из кэша, иначе скачать и закэшировать (gzip на диске)."""
-        path = self._cache_path(code)
+    def _layer_zip(self, code, fh):
+        """Открыть архив слоя из временного файла: кэш или сеть идут кусками, целиком в память не попадают."""
+        path, cached, size = self._cache_path(code), False, 0
         if path and path.exists() and (time.time() - path.stat().st_mtime) < self.ttl:
             try:
-                dec = zlib.decompressobj(wbits=31)
-                data = _inflate(dec, path.read_bytes(), _MAX_LAYER)
-                if not dec.eof:
-                    raise EOFError("кэш недописан")
-                return data, True
+                with gzip.open(path, "rb") as src:
+                    while chunk := src.read(1 << 20):
+                        size += len(chunk)
+                        if size > _MAX_LAYER:
+                            raise ConnectorError(f"ГИС ОГД: распакованный слой больше {_MAX_LAYER // 2**20} МБ")
+                        fh.write(chunk)
+                cached = True
             except (OSError, EOFError, zlib.error, ConnectorError):
                 path.unlink(missing_ok=True)       # недописанный кэш — скачать заново, а не падать до конца срока
-        url = f"{self.base}/layers/{code}/export/?format=shp"
-        with self.gate():
-            if self.progress and self.transport is _http_get:
-                raw = _http_get(url, progress=lambda got, total: self.progress(code, got, total, "download"))
-            else:
-                raw = self.transport(url)
-        if self.progress:
-            self.progress(code, len(raw), len(raw), "parse")
-        if not zipfile.is_zipfile(io.BytesIO(raw)):       # страница ошибки портала не должна лечь в кэш на неделю
-            raise ConnectorError(f"ГИС ОГД: слой {code} — ответ портала не архив SHP, попробуйте позже")
-        if path:
-            with _tmp_beside(path) as tmp:         # свой временный файл: две вкладки не склеят чужие хвосты
-                tmp.write_bytes(gzip.compress(raw, 6))
-        time.sleep(_PAUSE)
-        return raw, False
+                fh.seek(0)
+                fh.truncate()
+                size = 0
+        if not cached:
+            url = f"{self.base}/layers/{code}/export/?format=shp"
+            with self.gate():
+                for chunk in self._download_chunks(url, code, final_stage="parse", timeout=300):
+                    size += len(chunk)
+                    if size > _MAX_LAYER:
+                        raise ConnectorError(f"ГИС ОГД: ответ больше {_MAX_LAYER // 2**20} МБ")
+                    fh.write(chunk)
+            fh.seek(0)
+            if not zipfile.is_zipfile(fh):         # страница ошибки портала не должна лечь в кэш на неделю
+                raise ConnectorError(f"ГИС ОГД: слой {code} — ответ портала не архив SHP, попробуйте позже")
+            if path:
+                fh.seek(0)
+                with _tmp_beside(path) as tmp, gzip.open(tmp, "wb", compresslevel=6) as out:
+                    shutil.copyfileobj(fh, out, 1 << 20)     # свой временный файл: вкладки не склеят чужие хвосты
+            time.sleep(_PAUSE)
+        fh.seek(0)
+        try:
+            return zipfile.ZipFile(fh), cached, size
+        except zipfile.BadZipFile:
+            if cached and path:
+                path.unlink(missing_ok=True)
+            raise ConnectorError(f"ГИС ОГД: слой {code} — ответ не архив SHP") from None
 
     @staticmethod
     def _cut(v):
@@ -631,31 +639,41 @@ class GisogdApi(Connector):
             return False
         return 245 <= len(v.encode("utf-8")) <= 256 or 245 <= len(v) <= 254
 
-    def _csv_text(self, code):
-        """CSV-выгрузка слоя (format=csv): полные тексты без предела dBASE. Кэш <код>.csv.gz рядом со слоем, срок тот же
-        и не старше .shp.gz (обновили слой — обновили и CSV); сеть — как у слоя: пауза после запроса, до трёх попыток."""
+    def _csv_file(self, code, fh):
+        """Открыть CSV как текстовый поток: кэш и сеть читаются кусками, вся таблица в память не попадает."""
         path, gz = self._cache_child(code, f"{code}.csv.gz"), self._cache_path(code)
         if path and path.exists() and (time.time() - path.stat().st_mtime) < self.ttl \
                 and not (gz and gz.exists() and path.stat().st_mtime < gz.stat().st_mtime):
             try:
-                dec = zlib.decompressobj(wbits=31)
-                data = _inflate(dec, path.read_bytes(), _MAX_LAYER)
-                if not dec.eof:
-                    raise EOFError("кэш недописан")
-                return data.decode("utf-8-sig")
+                size = 0
+                with gzip.open(path, "rb") as src:
+                    while chunk := src.read(1 << 20):
+                        size += len(chunk)
+                        if size > _MAX_LAYER:
+                            raise ConnectorError("ГИС ОГД: распакованный CSV больше допустимого")
+                        fh.write(chunk)
+                fh.seek(0)
+                return io.TextIOWrapper(fh, encoding="utf-8-sig", newline="")
             except (OSError, EOFError, zlib.error, ConnectorError, UnicodeDecodeError):
                 path.unlink(missing_ok=True)
+                fh.seek(0)
+                fh.truncate()
         fail = self._cache_child(code, f"{code}.csv.fail")      # метка сбоя: время — её mtime
         if fail and fail.exists() and 0 <= time.time() - fail.stat().st_mtime < _CSV_COOLDOWN:
             raise ConnectorError(f"ГИС ОГД: слой {code} — CSV недавно не получен, повтор позже")
         try:
+            size = 0
             with self.gate():
-                raw = self.transport(f"{self.base}/layers/{code}/export/?format=csv")
+                for chunk in self._download_chunks(f"{self.base}/layers/{code}/export/?format=csv", code, timeout=300):
+                    size += len(chunk)
+                    if size > _MAX_LAYER:
+                        raise ConnectorError(f"ГИС ОГД: ответ больше {_MAX_LAYER // 2**20} МБ")
+                    fh.write(chunk)
+            fh.seek(0)
             try:
-                text = raw.decode("utf-8-sig")
+                head = fh.readline().decode("utf-8-sig")
             except UnicodeDecodeError:
                 raise ConnectorError(f"ГИС ОГД: слой {code} — CSV не в UTF-8") from None
-            head = text.split("\n", 1)[0]
             if ";" not in head or not ("orbis_id" in head or "gisguid" in head):
                 raise ConnectorError(f"ГИС ОГД: слой {code} — ответ портала не CSV слоя")
         except Exception:
@@ -667,39 +685,43 @@ class GisogdApi(Connector):
         if fail:
             fail.unlink(missing_ok=True)
         if path:
-            with _tmp_beside(path) as tmp:
-                tmp.write_bytes(gzip.compress(raw, 6))
+            fh.seek(0)
+            with _tmp_beside(path) as tmp, gzip.open(tmp, "wb", compresslevel=6) as out:
+                shutil.copyfileobj(fh, out, 1 << 20)
         time.sleep(_PAUSE)
-        return text
+        fh.seek(0)
+        return io.TextIOWrapper(fh, encoding="utf-8-sig", newline="")
 
     def _csv_full(self, code, oids, guids, fields):
         """Полные значения полей fields для объектов с обрезанным текстом → ({orbis_id | "g:"+gisguid: {поле: значение}},
         поля, которые в CSV есть). Колонки CSV → имена .dbf: CSV_TO_DBF, иначе та же колонка или её первые 10 знаков."""
-        rd = csv.reader(io.StringIO(self._csv_text(code)), delimiter=";")
-        head = [h.strip().lstrip("\ufeff") for h in next(rd, [])]
-        col = {h: i for i, h in enumerate(head)}
-        names = []                                  # (индекс колонки, [имена полей .dbf по возрастанию приоритета])
-        for h, i in col.items():
-            names.append((i, [h[:10], h] + ([CSV_TO_DBF[h]] if h in CSV_TO_DBF else [])))
-        covered = {n for _, ns in names for n in ns} & set(fields)
-        out = {}
-        io_, gi = col.get("orbis_id"), col.get("gisguid")
-        for row in rd:
-            oid = row[io_].strip() if io_ is not None and io_ < len(row) else ""
-            guid = row[gi].strip() if gi is not None and gi < len(row) else ""
-            if oid not in oids and guid not in guids:
-                continue
-            d = {}
-            for i, ns in names:
-                if i < len(row):
-                    for n in ns:
-                        d[n] = row[i].strip()
-            d = {k: v for k, v in d.items() if k in covered}
-            if guid:
-                out["g:" + guid] = d
-            if oid:
-                out[oid] = d
-        return out, covered
+        import tempfile
+        with tempfile.TemporaryFile() as raw, self._csv_file(code, raw) as text:
+            rd = csv.reader(text, delimiter=";")
+            head = [h.strip().lstrip("\ufeff") for h in next(rd, [])]
+            col = {h: i for i, h in enumerate(head)}
+            names = []                              # (индекс колонки, [имена полей .dbf по возрастанию приоритета])
+            for h, i in col.items():
+                names.append((i, [h[:10], h] + ([CSV_TO_DBF[h]] if h in CSV_TO_DBF else [])))
+            covered = {n for _, ns in names for n in ns} & set(fields)
+            out = {}
+            io_, gi = col.get("orbis_id"), col.get("gisguid")
+            for row in rd:
+                oid = row[io_].strip() if io_ is not None and io_ < len(row) else ""
+                guid = row[gi].strip() if gi is not None and gi < len(row) else ""
+                if oid not in oids and guid not in guids:
+                    continue
+                d = {}
+                for i, ns in names:
+                    if i < len(row):
+                        for n in ns:
+                            d[n] = row[i].strip()
+                d = {k: v for k, v in d.items() if k in covered}
+                if guid:
+                    out["g:" + guid] = d
+                if oid:
+                    out[oid] = d
+            return out, covered
 
     def _long_texts(self, code, ids):
         """dBASE режет текст на 254 байтах: списки ВРИ ПЗЗ и ограничения ОКН приходят обрезанными. Полные строки
@@ -800,12 +822,14 @@ class GisogdApi(Connector):
         if fast is not None:
             return make_result(fast, {"code": code, "bbox": ",".join(f"{v:.5f}" for v in query)},
                                source_doc="ГИС ОГД Москвы (gisogd.mos.ru), выгрузка по экстенту", notes=[])
-        raw, cached = self._layer_bytes(code)
+        import tempfile
+        raw = tempfile.TemporaryFile()
+        cached, raw_size = False, 0
         # слой идёт двумя проходами по SHP, без списка всех объектов в памяти: 1) какие объекты с обрезанным текстом;
         # 2) объекты по одному → строка построчного кэша (сразу на диск) и, если в области, в ответ
         out, count = [], 0
         try:
-            zf = _zip_of(raw, code)
+            zf, cached, raw_size = self._layer_zip(code, raw)
             _prj, recs = iter_zip(zf)
             cut_ids, cut_guids, cut_fields = set(), set(), set()
             for r in recs:
@@ -873,6 +897,8 @@ class GisogdApi(Connector):
             if isinstance(e, (ValueError, KeyError, IndexError, struct.error, zipfile.BadZipFile)):
                 raise ConnectorError(f"ГИС ОГД: слой {code} — архив SHP повреждён или не разобран") from None
             raise ConnectorError(f"ГИС ОГД: слой {code} не разобран: {clean_msg(e)}") from None
+        finally:
+            raw.close()
 
         notes = []
         if csv_failed and left:
@@ -880,7 +906,7 @@ class GisogdApi(Connector):
                          f"(полная выгрузка CSV не получена, {left} об.)")
         if not cached:
             notes.append(f"слой {code} загружен целиком ({count} об., "
-                         f"{len(raw)/1e6:.0f} МБ) — портал не фильтрует по области; "
+                         f"{raw_size/1e6:.0f} МБ) — портал не фильтрует по области; "
                          f"дальше берётся из кэша")
         return make_result(
             out,
